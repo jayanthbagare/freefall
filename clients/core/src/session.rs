@@ -28,6 +28,11 @@ pub struct ClientConfig {
     pub mode: Mode,
     pub scope: CaptureScope,
     pub drive_consent: bool,
+    /// Drive mode: once the agent has posted input, user input takes over
+    /// even when no command is in flight (the model is thinking between
+    /// steps). Off: takeover applies only while commands are queued or the
+    /// agent holds something, as on macOS.
+    pub takeover_after_first_input: bool,
     pub confirm: ConfirmPolicy,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
@@ -45,12 +50,26 @@ impl ClientConfig {
             mode: Mode::DryRun,
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
+            takeover_after_first_input: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
         }
     }
 }
+
+/// Asks the user a `confirm.request` (the summary, the seconds the brain
+/// waits) and returns their answer. A client without one denies.
+pub type Confirmer = Box<dyn FnMut(&str, f64) -> bool>;
+
+/// Opens or brings forward an app, a folder or a web link by name (`open
+/// "Name"`). Ok is the `observed.via` value; Err the refusal, such as
+/// `open_not_found`.
+pub type Opener = Box<dyn FnMut(&str) -> Result<&'static str, String>>;
+
+/// Shows one Guide drawing on screen (global points). A client without one
+/// acknowledges the line and draws nothing.
+pub type Drawer = Box<dyn FnMut(&crate::ink::Ink) -> Result<(), String>>;
 
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
@@ -85,7 +104,10 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+// One frame goes out every second while a task runs, and a slow model can
+// take half a minute to answer about the frame it was shown: its lines must
+// still find that frame's mapping. A mapping is six numbers.
+const KEEP_FRAMES: usize = 180;
 const KEEP_TABLES: usize = 8;
 
 const POINTER_REFUSAL_HINT: &str =
@@ -140,12 +162,21 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// The agent has posted real input in this session (drive mode).
+    engaged: bool,
+    /// The user's input interrupted the agent.
+    taken_over: bool,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    confirmer: Option<Confirmer>,
+    opener: Option<Opener>,
+    drawer: Option<Drawer>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
+    /// Every command run, with the line the brain sent: `(cmd_id, line)`.
+    pub lines: Vec<(String, String)>,
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
@@ -172,6 +203,12 @@ impl<T: Transport> Client<T> {
             arbiter: InputArbiter::new(),
             queue: VecDeque::new(),
             wake: None,
+            engaged: false,
+            taken_over: false,
+            lines: Vec::new(),
+            confirmer: None,
+            opener: None,
+            drawer: None,
             finished: Vec::new(),
             stopped: false,
             monitor: None,
@@ -427,7 +464,10 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let mut approved = self.cfg.confirm.approves(&r.summary) && !self.stopped && !self.taken_over;
+                if !approved && !self.stopped && !self.taken_over {
+                    approved = self.ask_user(&r.summary, r.countdown_s)?;
+                }
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -500,6 +540,8 @@ impl<T: Transport> Client<T> {
     }
 
     fn execute(&mut self, c: &WireCommand) -> CommandResult {
+        // What the brain asked for, kept for the run's printed results.
+        self.lines.push((c.cmd_id.clone(), c.line.clone()));
         let outcome = self.run(c);
         let at = self.now();
         match outcome {
@@ -523,6 +565,10 @@ impl<T: Transport> Client<T> {
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
+        }
+        // Guide drawings post no input: they go to the overlay, in any mode.
+        if let Some(ink) = crate::ink::parse(&c.line) {
+            return self.draw(c, &ink.map_err(|e| format!("bad_command: {e}"))?);
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
@@ -557,10 +603,16 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
-            Ok(via) => Ok(json!({ "via": via })),
+            Ok(via) => {
+                self.engaged = true;
+                Ok(json!({ "via": via }))
+            }
             Err(e) => {
-                // Part of the events may have gone out: let go of anything
-                // the agent still holds before reporting the failure.
+                // Part of the events may have gone out (a post the user's
+                // input cut short): the agent has touched the real input.
+                self.engaged = true;
+                // Let go of anything the agent still holds before reporting
+                // the failure.
                 let released = self.release_input();
                 if !released.is_empty() {
                     self.log.push(format!("released after a failed post: {released:?}"));
@@ -605,6 +657,70 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// The user answers `confirm.request` through this (a dialog, a prompt).
+    pub fn set_confirmer(&mut self, confirmer: Confirmer) {
+        self.confirmer = Some(confirmer);
+    }
+
+    /// Guide drawings (`highlight`, `circle`, `arrow`, `point`, `clear`) show
+    /// through this.
+    pub fn set_drawer(&mut self, drawer: Drawer) {
+        self.drawer = Some(drawer);
+    }
+
+    /// One drawing line: mapped from the frame the model saw to the screen
+    /// and handed to the overlay. Without an overlay it is acknowledged.
+    fn draw(&mut self, c: &WireCommand, ink: &crate::ink::Ink) -> Result<Value, String> {
+        let Some(drawer) = self.drawer.as_mut() else {
+            return Ok(json!({ "via": "noop" }));
+        };
+        let on_screen = if *ink == crate::ink::Ink::Clear {
+            ink.clone()
+        } else {
+            // The frame the model looked at, or the newest one when that is
+            // no longer kept (a slow model): a drawing posts nothing, and
+            // every frame of a session maps the same display the same way.
+            let seq = c.frame_seq.or(c.seq);
+            let mapping = self
+                .frames
+                .iter()
+                .find(|(s, _)| Some(*s) == seq)
+                .or(self.frames.back())
+                .map(|(_, m)| *m)
+                .ok_or("no_frame_mapping")?;
+            ink.on_screen(&mapping)
+        };
+        drawer(&on_screen)?;
+        Ok(json!({ "via": "overlay" }))
+    }
+
+    /// `open "Name"` acts through this.
+    pub fn set_opener(&mut self, opener: Opener) {
+        self.opener = Some(opener);
+    }
+
+    /// Put a confirmation to the user. Answering takes their own mouse or
+    /// keyboard, which is no takeover: what they did meanwhile is dropped,
+    /// except Esc, which still counts toward Esc twice.
+    fn ask_user(&mut self, summary: &str, countdown_s: f64) -> Result<bool, String> {
+        let Some(confirmer) = self.confirmer.as_mut() else {
+            return Ok(false);
+        };
+        let approved = confirmer(summary, countdown_s);
+        let events = self.monitor.as_mut().map(|m| m()).unwrap_or_default();
+        for e in events {
+            if matches!(e.kind, safety::UserEventKind::KeyDown { escape: true }) {
+                self.on_user_event(e)?;
+            }
+        }
+        Ok(approved && !self.stopped)
+    }
+
+    /// True once the user's own input interrupted the agent.
+    pub fn taken_over(&self) -> bool {
+        self.taken_over
+    }
+
     /// The OS user-input monitor, polled between brain messages and before
     /// every command.
     pub fn set_user_monitor(&mut self, monitor: UserMonitor) {
@@ -632,7 +748,7 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -642,7 +758,15 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        // Opening puts a window on the user's screen: drive mode only.
+        match (self.cfg.mode, self.opener.as_mut()) {
+            (Mode::Drive, Some(opener)) => {
+                let via = opener(name)?;
+                self.engaged = true;
+                Ok(json!({ "via": via }))
+            }
+            _ => Err("bad_command: this client cannot open apps or folders yet".into()),
+        }
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -725,11 +849,15 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let engaged = self.cfg.takeover_after_first_input && self.engaged && !self.taken_over;
+        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty() || engaged);
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
+            Decision::Interrupt => {
+                self.taken_over = true;
+                NackScope::UserInput
+            }
             Decision::KillAll => {
                 self.stopped = true;
                 NackScope::Escape

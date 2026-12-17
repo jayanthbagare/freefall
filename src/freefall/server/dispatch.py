@@ -79,6 +79,8 @@ def crop_png(frame, a):
 # brain crops inspect's zoom from it before the client runs the line): a
 # screen that changed since cannot make them act on the wrong thing.
 READS_ITS_FRAME = frozenset({"inspect"})
+# Lines that only show something on screen: the pointer overlay and drawings.
+SHOWS_ONLY = frozenset({"point_at", "el_point"}) | draw.ALL_DRAW_VERBS
 
 
 def stale(cmd, frame, latest, now):
@@ -86,6 +88,11 @@ def stale(cmd, frame, latest, now):
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
+    if cmd.verb in SHOWS_ONLY:
+        # A drawing posts no input either. What it marks may move all the
+        # time (a video, a camera preview): its pixels always differ from the
+        # frame the model saw, and the drawing was silently dropped.
+        return False
     point = target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
         return False

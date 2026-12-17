@@ -33,6 +33,14 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    /// The user's consent to drive mode (the real pointer and keyboard):
+    /// `--allow-drive`. Without it drive is refused.
+    pub allow_drive: bool,
+    /// `--approve-unknown-focus`: answer yes when the brain asks only
+    /// because it does not know which element has the keyboard focus
+    /// (`safety::ConfirmPolicy::UnknownFocus`). Every other question still
+    /// goes to the user, or is denied without one.
+    pub approve_unknown_focus: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -44,6 +52,8 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         fake: false,
         seconds: 30,
         yes: false,
+        allow_drive: false,
+        approve_unknown_focus: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -56,20 +66,20 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--allow-drive" => a.allow_drive = true,
+            "--approve-unknown-focus" => a.approve_unknown_focus = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // Drive moves the real pointer and types on the real keyboard. A
+    // headless client has no consent dialog, so the consent is a flag the
+    // user (or the launcher they set up) passes on purpose. The session
+    // sends it as `drive_consent`, and the brain may still refuse it.
+    if a.mode == Mode::Drive && !a.allow_drive {
+        return Err(
+            "drive mode moves the real pointer and types on the real keyboard: add --allow-drive to consent".into(),
+        );
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
@@ -82,7 +92,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--allow-drive] [--approve-unknown-focus]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -167,6 +177,13 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// How the user answers the brain's confirmations. None: every one is
+    /// denied (a headless client).
+    pub confirmer: Option<crate::session::Confirmer>,
+    /// How `open "Name"` opens apps, folders and links. None: refused.
+    pub opener: Option<crate::session::Opener>,
+    /// The overlay Guide drawings show on. None: they are acknowledged only.
+    pub drawer: Option<crate::session::Drawer>,
 }
 
 impl RunHooks {
@@ -178,6 +195,9 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            confirmer: None,
+            opener: None,
+            drawer: None,
         }
     }
 }
@@ -215,6 +235,13 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    cfg.drive_consent = a.mode == Mode::Drive && a.allow_drive;
+    if a.approve_unknown_focus {
+        cfg.confirm = crate::safety::ConfirmPolicy::UnknownFocus;
+    }
+    // Once the agent has used the real pointer or keyboard, the user's own
+    // input stops the task even while the model is thinking.
+    cfg.takeover_after_first_input = a.mode == Mode::Drive;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -236,6 +263,15 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(confirmer) = hooks.confirmer.take() {
+        c.set_confirmer(confirmer);
+    }
+    if let Some(opener) = hooks.opener.take() {
+        c.set_opener(opener);
+    }
+    if let Some(drawer) = hooks.drawer.take() {
+        c.set_drawer(drawer);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -281,12 +317,19 @@ pub fn run_with_output(
             r.ok,
             r.error.as_deref().unwrap_or_default()
         ));
+        // The line itself, so a run's log shows what was asked for.
+        if let Some((_, line)) = c.lines.iter().find(|(id, _)| *id == r.cmd_id) {
+            output(format!("  line: {line}"));
+        }
     }
     for s in &c.said {
         output(format!("say: {s}"));
     }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
+    }
+    if c.taken_over() {
+        output("stopped: you took over the mouse or keyboard".into());
     }
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
@@ -758,7 +801,14 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert!(
+            parse_args(&s(&["--mode", "drive"]))
+                .unwrap_err()
+                .contains("--allow-drive"),
+            "drive needs the consent flag"
+        );
+        let drive = parse_args(&s(&["--mode", "drive", "--allow-drive"])).unwrap();
+        assert!(drive.mode == Mode::Drive && drive.allow_drive);
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

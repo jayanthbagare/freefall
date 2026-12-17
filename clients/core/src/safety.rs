@@ -132,6 +132,30 @@ pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    /// Approve only the brain's "the focused element is unknown" question;
+    /// every other one is denied (or put to the user, when the client has a
+    /// confirmer). A full-screen client reads no app's accessibility tree, so
+    /// the brain never knows what has the keyboard focus and asks before
+    /// every Space, Return and typed text, although its risk score for the
+    /// line was under the threshold. A send, a delete, a payment and
+    /// anything scored risky are worded differently and are still asked.
+    UnknownFocus,
+}
+
+/// How the brain ends the summary of a question asked only because it does
+/// not know the focused element (`press return (the focused element is unknown)`).
+pub const UNKNOWN_FOCUS_SUFFIX: &str = " (the focused element is unknown)";
+
+impl ConfirmPolicy {
+    /// True when this policy answers a `confirm.request` with this summary
+    /// with yes by itself.
+    pub fn approves(self, summary: &str) -> bool {
+        match self {
+            ConfirmPolicy::Deny => false,
+            ConfirmPolicy::Approve => true,
+            ConfirmPolicy::UnknownFocus => summary.ends_with(UNKNOWN_FOCUS_SUFFIX),
+        }
+    }
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?
@@ -226,5 +250,15 @@ mod tests {
         );
         assert!(check_mode(Mode::Guide, Some(Mode::Guide), true, true).is_err());
         assert_eq!(ConfirmPolicy::default(), ConfirmPolicy::Deny);
+        let unknown = "press win+space (the focused element is unknown)";
+        let named = "press space (button \"Delete selected\")";
+        // Typed text that only quotes the phrase ends with the quote.
+        let quoted = "type \"hi (the focused element is unknown)\"";
+        assert!(!ConfirmPolicy::Deny.approves(unknown));
+        assert!(ConfirmPolicy::Approve.approves(named));
+        assert!(ConfirmPolicy::UnknownFocus.approves(unknown));
+        for other in [named, quoted, "click 10 20", "press return (button \"Send\")", ""] {
+            assert!(!ConfirmPolicy::UnknownFocus.approves(other), "{other}");
+        }
     }
 }
