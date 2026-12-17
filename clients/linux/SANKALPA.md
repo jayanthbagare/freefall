@@ -31,3 +31,11 @@ Keys go to the focused window. Known limit: shift with a digit or symbol key giv
 (typed text is not affected).
 
 Build: `cargo build --release --features pipewire -p freefall-linux` in `clients/`.
+
+## Windows
+
+The Windows client (`clients/windows`) already had drive mode (`SendInput`) and takeover (low-level hooks). This
+branch adds the same hooks there: `--confirm-command` and `--draw-command` (core `external.rs`; the value is a program,
+or a JSON list such as `["pythonw.exe","overlay.py"]` for a script), and `open "Name"` for Start menu shortcuts, the
+user's folders and http(s) links (`clients/windows/src/open.rs`). Type-checked from Linux with
+`cargo check -p freefall-windows --target x86_64-pc-windows-msvc`; not yet run on Windows.

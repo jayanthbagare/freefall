@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod consent;
 pub mod disclosure;
+pub mod external;
 pub mod fakes;
 pub mod ink;
 pub mod lines;

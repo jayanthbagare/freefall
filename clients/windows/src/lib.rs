@@ -25,6 +25,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod open;
 pub mod uia;
 pub mod winlist;
 
@@ -32,6 +33,7 @@ pub mod winlist;
 pub mod win;
 
 use freefall_client_core::consent::Gate;
+use freefall_client_core::external;
 use freefall_client_core::fakes;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 
@@ -61,6 +63,24 @@ pub fn disclosure(a: &Args) -> String {
 /// Windows backends (Windows only).
 pub fn main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The user's own programs for the brain's confirmations and for Guide
+    // drawings (see core `external`): taken out before the shared parser.
+    let mut taken = [None, None];
+    let mut args = args;
+    for (slot, flag) in taken.iter_mut().zip(["--confirm-command", "--draw-command"]) {
+        match external::take_value(args, flag) {
+            Ok((rest, value)) => (args, *slot) = (rest, value),
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        }
+    }
+    let [confirm_command, draw_command] = taken;
+    let commands = Commands {
+        confirm: confirm_command,
+        draw: draw_command,
+    };
     let a = match runner::parse_args(&args) {
         Ok(a) => a,
         Err(e) => {
@@ -75,14 +95,14 @@ pub fn main() -> i32 {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
     } else {
-        run_real(&a, print)
+        run_real(&a, commands, print)
     };
     runner::exit_code(result)
 }
 
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+fn run_real(a: &Args, commands: Commands, print: impl FnMut(String)) -> Result<(), String> {
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
     let mut started = ensured.started;
@@ -111,7 +131,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         };
         runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
     } else {
-        real(a, owner_token, print)
+        real(a, owner_token, commands, print)
     };
     match &mut started {
         // The brain this run started: if it died, its own output says why.
@@ -133,8 +153,15 @@ pub fn explain(error: String) -> String {
     }
 }
 
+/// `--confirm-command` and `--draw-command`, when given.
+#[derive(Debug, Clone, Default)]
+pub struct Commands {
+    pub confirm: Option<String>,
+    pub draw: Option<String>,
+}
+
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, commands: Commands, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
     let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
@@ -147,15 +174,17 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a))),
         owner_token,
-        confirmer: None,
-        opener: None,
-        drawer: None,
+        confirmer: commands.confirm.map(external::confirmer),
+        // `open "Name"` starts things for real: drive mode only.
+        opener: (a.mode == freefall_client_core::protocol::Mode::Drive)
+            .then(|| Box::new(open::open) as freefall_client_core::session::Opener),
+        drawer: commands.draw.map(external::drawer),
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, _: Commands, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
@@ -206,7 +235,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            real(&runner::parse_args(&[]).unwrap(), None, Commands::default(), |_| {})
                 .unwrap_err()
                 .contains("Windows only")
         );

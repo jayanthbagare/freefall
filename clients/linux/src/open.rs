@@ -20,40 +20,7 @@ pub enum Target {
     Link(String),
 }
 
-pub const NOT_FOUND: &str = "open_not_found";
-pub const SCHEME_REFUSED: &str = "open_scheme_refused";
-pub const INVALID_URL: &str = "open_invalid_url";
-
-/// A web link, when `name` is one. A link with another scheme (file:,
-/// javascript:, an app's own) is refused and never read as an app name.
-pub fn link(name: &str) -> Result<Option<String>, &'static str> {
-    let text = name.trim();
-    let Some((scheme, rest)) = text.split_once(':') else {
-        return Ok(None);
-    };
-    let mut chars = scheme.chars();
-    let is_scheme = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c));
-    if !is_scheme {
-        return Ok(None);
-    }
-    if !["http", "https"].contains(&scheme.to_ascii_lowercase().as_str()) {
-        return Err(SCHEME_REFUSED);
-    }
-    let host = rest
-        .strip_prefix("//")
-        .map(|r| r.split(['/', '?', '#']).next().unwrap_or_default())
-        .unwrap_or_default();
-    let plain = text.len() <= 200
-        && !text.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-        && !host.is_empty()
-        && !host.contains(['@', '%']);
-    if plain {
-        Ok(Some(text.to_string()))
-    } else {
-        Err(INVALID_URL)
-    }
-}
+pub use freefall_client_core::external::{INVALID_URL, NOT_FOUND, SCHEME_REFUSED, link};
 
 /// Spoken folder names under the home directory ("" is home itself).
 const FOLDERS: [(&str, &str); 9] = [
