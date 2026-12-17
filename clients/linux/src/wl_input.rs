@@ -468,7 +468,26 @@ mod linux {
         /// or after that time.
         fn post_events(&mut self, events: &[PlannedEvent], guard: Option<f64>) -> Result<(), String> {
             // A key no keymap can hold fails before anything goes out.
-            input::ops(events)?;
+            let ops = input::ops(events)?;
+            // Every key of this post gets its place in the keymap first, and
+            // the keymap goes out once. A keymap sent between two keys makes
+            // the compositor drop the keys that follow it: only the first
+            // character of a text arrived.
+            let mut grew = false;
+            for op in &ops {
+                if let Op::Key { keysym, .. } = op {
+                    grew |= self.keymap.code(*keysym)?.1;
+                }
+            }
+            if grew {
+                self.upload_keymap()?;
+                if self.mods != 0 {
+                    self.keyboard.modifiers(self.mods, 0, 0, 0);
+                }
+                self.sync()?;
+                // Windows take the new keymap in before the first key.
+                std::thread::sleep(Duration::from_millis(80));
+            }
             for event in events {
                 for op in input::ops(std::slice::from_ref(event))? {
                     if let Some(since) = guard {
