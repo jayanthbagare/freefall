@@ -203,7 +203,10 @@ fn command_confirmer(
         } else {
             CONFIRM_MAX_S
         };
-        let child = Command::new(&command)
+        // PROGRAM, or a JSON list of a program and its first arguments.
+        let parts = freefall_client_core::external::parts(&command);
+        let child = Command::new(&parts[0])
+            .args(&parts[1..])
             .arg(summary)
             .arg(format!("{}", seconds as u64))
             .stdin(Stdio::null())
@@ -248,11 +251,13 @@ fn command_drawer(command: String) -> freefall_client_core::session::Drawer {
     Box::new(move |ink| {
         let mut line = ink.to_json().to_string();
         line.push('\n');
+        let parts = freefall_client_core::external::parts(&command);
         // Twice: an overlay that went away (its drawings faded) starts again.
         for _ in 0..2 {
             if overlay.is_none() {
                 overlay = Some(
-                    Command::new(&command)
+                    Command::new(&parts[0])
+                        .args(&parts[1..])
                         .stdin(Stdio::piped())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
